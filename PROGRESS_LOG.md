@@ -12,7 +12,12 @@ Newest first.
   `build-native.sh` builds `*.v13.*` shaders for Vulkan 1.3 (SPIR-V 1.6); app SpeedScenes entries; `tools/malu/`
   (probe, per-case recorder, rd chip fix, ir3 disassembler without error limit, decode script, lane emulator, one-subgroup
   matmul test) with a README.
-- Local check: dlbench builds with -Werror (Termux clang, Mesa Vulkan headers). Not yet run on a device; app not built.
+- Local check: dlbench builds with -Werror (Termux clang, Mesa Vulkan headers). Device run on the REDMAGIC 12 Pro (A850),
+  dlbench run directly (app not built yet), GPU time, two runs: System driver fp16 13.75 / 10.29 TFLOPS, int8 19.9 / 14.9 TOPS;
+  Banners-AIO with the matrix unit (local build of BT feat/a850-malu 7708836) fp16 13.55 / 10.13, int8 10.6 / 10.4 (its int8
+  loads are per byte). First version (one B, loop of 256) was collapsed by the Qualcomm compiler (one product x 256 = fake
+  63 TFLOPS); scaling B in the loop CRASHES the Qualcomm compiler (libllvm-qgl generateMALUWMMA, null pointer); so B is now
+  reloaded (one of 8 tiles) every pass.
 - Open/Next: device run of the new scenes on the System driver and Banners-AIO (A850 MALU build); CI build; merge/release = user word.
 
 ## 2026-11-21 — GPL-3.0 license added (main)

@@ -1428,7 +1428,7 @@ out:
 
 /* matrix / matrix8: matrix cores through VK_KHR_cooperative_matrix. One subgroup per workgroup
  * keeps one accumulator tile and runs 256 multiply-adds on it (fp16 x fp16 + fp16, or
- * int8 x int8 + int32), with the tile size the driver lists for that type. Value = TFLOPS / TOPS
+ * int8 x int8 + int32), B loaded fresh each time, with the tile size the driver lists. Value = TFLOPS / TOPS
  * (2 * M * N * K * 256 per workgroup). */
 #define MAT_GROUPS 4096u
 #define MAT_ITERS 256u
@@ -1456,6 +1456,17 @@ static int pick_matrix(int int8, uint32_t *m, uint32_t *n, uint32_t *k)
 }
 
 struct mat_gen { uint32_t mk, kn; int int8; };
+
+static void comp_record_nopc(VkCommandBuffer cb, double t, void *p)
+{
+    struct comp_ctx *c = p;
+    memory_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.pl_comp, 0, 1, &c->set, 0, NULL);
+    vkCmdDispatch(cb, c->groups, 1, 1);
+}
 
 static void gen_matrix(uint8_t *dst, VkDeviceSize off, VkDeviceSize n, const void *ctx)
 {
@@ -1493,7 +1504,7 @@ static int scene_matrix_common(const char *name, int int8)
     }
     const VkDeviceSize esz = int8 ? 1 : 2, osz = int8 ? 4 : 2;
     struct mat_gen gen = { M * K, K * N, int8 };
-    VkDeviceSize in_size = (VkDeviceSize)(M * K + K * N) * esz;
+    VkDeviceSize in_size = (VkDeviceSize)(M * K + 8 * K * N) * esz;   /* A + 8 B tiles */
     VkDeviceSize out_size = (VkDeviceSize)MAT_GROUPS * M * N * osz;
     CK(make_buffer(in_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &in_b, &in_m, NULL), "creating the input buffer");
@@ -1523,7 +1534,7 @@ static int scene_matrix_common(const char *name, int int8)
     ci.layout = g.pl_comp;
     CK(vkCreateComputePipelines(g.device, VK_NULL_HANDLE, 1, &ci, NULL, &c.pipe), "creating the pipeline");
     c.groups = MAT_GROUPS;
-    struct loop L = { name, comp_record, &c, 0, 0 };
+    struct loop L = { name, comp_record_nopc, &c, 0, 0 };
     if ((rc = run_loop(&L, &st))) goto out;
     /* Every element is K * a * b * 256: fp16 0.125 * 0.125 * 16 * 256 = 64 for K = 16, int8 K * 256. */
     VkDeviceSize offs[4] = { 0, osz * 7, (VkDeviceSize)(MAT_GROUPS / 2) * M * N * osz + osz * 5, out_size - osz };
@@ -1543,7 +1554,9 @@ static int scene_matrix_common(const char *name, int int8)
     }
     double ops = 2.0 * M * N * K * MAT_ITERS * MAT_GROUPS;
     printf("DLBENCH note scene=%s msg=tile M=%u N=%u K=%u subgroup=%u\n", name, M, N, K, spec[3]);
-    print_result(name, &st, ops / 1e12 / (st.avg / 1000.0), int8 ? "TOPS" : "TFLOPS", "higher", check);
+    /* GPU time when the driver has timestamps: the per-frame CPU cost is not the matrix unit's. */
+    double ms = st.have_gpu && st.gpu > 0 ? st.gpu : st.avg;
+    print_result(name, &st, ops / 1e12 / (ms / 1000.0), int8 ? "TOPS" : "TFLOPS", "higher", check);
 out:
     scene_done();
     if (mod) vkDestroyShaderModule(g.device, mod, NULL);
