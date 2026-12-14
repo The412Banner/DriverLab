@@ -18,7 +18,11 @@ Newest first.
   loads are per byte). First version (one B, loop of 256) was collapsed by the Qualcomm compiler (one product x 256 = fake
   63 TFLOPS); scaling B in the loop CRASHES the Qualcomm compiler (libllvm-qgl generateMALUWMMA, null pointer); so B is now
   reloaded (one of 8 tiles) every pass.
-- Open/Next: device run of the new scenes on the System driver and Banners-AIO (A850 MALU build); CI build; merge/release = user word.
+- CI: build.yml run 49219758373 (headSha 3ceb530a) success; make_catalog kept the whole matrix preset. APK
+  DriverLab-v0.3.0-3ceb530a.apk sha256 d0294bd4…, installed on the REDMAGIC 12 Pro over 0.3.0 (same key, data kept),
+  starts, "Matrix cores" button shown, no crash in logcat (2026-12-14 01:02 EST). Banners-AIO final build (BT 7da44f2):
+  fp16 14.3 TFLOPS, int8 26.1 TOPS; matrix preset headless 72 pass / 0 fail.
+- Open/Next: merge/release = user word. Matrix preset and speed scenes not yet run from the app UI (only headless).
 
 ## 2026-11-21 — GPL-3.0 license added (main)
 - Why: no license file; Orion Store marks repos without one "Not Open Source". User picked GPL-3.0.
