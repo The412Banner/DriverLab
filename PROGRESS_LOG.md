@@ -2,6 +2,19 @@
 
 Newest first.
 
+## 2026-12-14 — Matrix cores: preset, speed scenes and mapping tools (feat/matrix-cores, in progress)
+- Why: user order (via the Odin session, 12-13 ~20:40 EST): use DriverLab to work out the Adreno 850 matrix unit (MALU) and
+  extend DriverLab on one new branch off main for it.
+- Built: `tools/presets.tsv` preset `matrix` "Matrix cores" (cooperative matrix multiply-add / saturated / cross, add,
+  length; subgroup scope); speed scenes `matrix` (fp16, TFLOPS) and `matrix8` (int8 -> int32, TOPS) in native/dlbench
+  (one accumulator tile per subgroup, 256 multiply-adds, tile size from the driver's own list, result checked; device made
+  with VK_KHR_cooperative_matrix + fp16/int8 storage when the driver has them, else the scenes print `skip`);
+  `build-native.sh` builds `*.v13.*` shaders for Vulkan 1.3 (SPIR-V 1.6); app SpeedScenes entries; `tools/malu/`
+  (probe, per-case recorder, rd chip fix, ir3 disassembler without error limit, decode script, lane emulator, one-subgroup
+  matmul test) with a README.
+- Local check: dlbench builds with -Werror (Termux clang, Mesa Vulkan headers). Not yet run on a device; app not built.
+- Open/Next: device run of the new scenes on the System driver and Banners-AIO (A850 MALU build); CI build; merge/release = user word.
+
 ## 2026-11-21 — GPL-3.0 license added (main)
 - Why: no license file; Orion Store marks repos without one "Not Open Source". User picked GPL-3.0.
 - Built: LICENSE (GitHub GPL-3.0 text) + README "License" section (bundled third-party parts keep their own licenses). Branch feat/gpl-license fast-forwarded to main; backup ref refs/backup/20261121/main-before-gpl-license = bc329b53. Same day: fastlane icon added for store listings (feat/fastlane-metadata).

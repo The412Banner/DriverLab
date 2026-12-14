@@ -1,0 +1,24 @@
+#version 450
+#pragma use_vulkan_memory_model
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+// Matrix cores: one cooperative matrix per subgroup, 256 multiply-adds on it (int8 -> int32).
+layout(local_size_x_id = 3) in;
+layout(constant_id = 0) const uint M = 16;
+layout(constant_id = 1) const uint N = 16;
+layout(constant_id = 2) const uint K = 32;
+layout(std430, set = 0, binding = 0) readonly buffer In { int8_t v[]; } i;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { int32_t v[]; } o;
+void main()
+{
+    coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+    coopmat<int8_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+    coopmat<int32_t, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> c =
+        coopmat<int32_t, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0);
+    coopMatLoad(a, i.v, 0, K, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, i.v, M * K, N, gl_CooperativeMatrixLayoutRowMajor);
+    for (int r = 0; r < 256; r++)
+        c = coopMatMulAdd(a, b, c);
+    coopMatStore(c, o.v, gl_WorkGroupID.x * M * N, N, gl_CooperativeMatrixLayoutRowMajor);
+}

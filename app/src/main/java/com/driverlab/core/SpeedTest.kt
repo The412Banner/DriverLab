@@ -35,6 +35,8 @@ object SpeedScenes {
         SpeedScene("bandwidth", "Memory speed", "Copies 64 MB in a compute shader: how fast the GPU moves data."),
         SpeedScene("passes", "Keep-the-picture passes", "8 drawing passes per frame that keep the previous picture and add to a grid of squares: how the driver uses the GPU's tile memory (GMEM)."),
         SpeedScene("pipelines", "Shader setup", "Builds 40 pipelines with nothing cached: how long the driver takes to prepare shaders, the cause of stutter in games. Lower is better."),
+        SpeedScene("matrix", "Matrix cores (fp16)", "Cooperative matrix multiply-adds in 16-bit floats: the speed of the GPU's matrix units (AI upscalers and LLMs use them). Needs VK_KHR_cooperative_matrix."),
+        SpeedScene("matrix8", "Matrix cores (int8)", "The same with 8-bit integers into 32-bit sums. Needs VK_KHR_cooperative_matrix."),
     )
 
     fun byId(id: String) = all.firstOrNull { it.id == id }

@@ -24,7 +24,9 @@ GEN="$(mktemp -d)"
 : > "$GEN/shaders.h"
 for s in "$HERE"/dlbench/shaders/*.vert "$HERE"/dlbench/shaders/*.frag "$HERE"/dlbench/shaders/*.comp; do
   n="$(basename "$s")"
-  glslangValidator -V --target-env vulkan1.0 --vn "spv_${n//./_}" -o "$GEN/$n.h" "$s" > /dev/null
+  env=vulkan1.0
+  case "$n" in *.v13.*) env=vulkan1.3 ;; esac   # cooperative matrix shaders need SPIR-V 1.6
+  glslangValidator -V --target-env "$env" --vn "spv_${n//./_}" -o "$GEN/$n.h" "$s" > /dev/null
   echo "#include \"$n.h\"" >> "$GEN/shaders.h"
 done
 "$CC" -O2 -fPIE -pie -Wall -Wextra -Wno-unused-parameter -Werror -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1 \

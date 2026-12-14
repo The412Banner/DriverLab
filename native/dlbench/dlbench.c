@@ -95,6 +95,13 @@ static struct {
     double seconds, warmup;
     int lost;
     double *times;
+    /* VK_KHR_cooperative_matrix ("matrix" / "matrix8" scenes) */
+    int coopmat;
+    uint32_t subgroup;
+#ifdef VK_KHR_cooperative_matrix
+    VkCooperativeMatrixPropertiesKHR cm[64];
+    uint32_t cm_count;
+#endif
 } g;
 
 /* ---- output ---- */
@@ -1419,6 +1426,146 @@ out:
     return rc;
 }
 
+/* matrix / matrix8: matrix cores through VK_KHR_cooperative_matrix. One subgroup per workgroup
+ * keeps one accumulator tile and runs 256 multiply-adds on it (fp16 x fp16 + fp16, or
+ * int8 x int8 + int32), with the tile size the driver lists for that type. Value = TFLOPS / TOPS
+ * (2 * M * N * K * 256 per workgroup). */
+#define MAT_GROUPS 4096u
+#define MAT_ITERS 256u
+
+#ifdef VK_KHR_cooperative_matrix
+static int pick_matrix(int int8, uint32_t *m, uint32_t *n, uint32_t *k)
+{
+    /* The smallest N of the subgroup-scope configs for the type (the hardware tile), largest M * K. */
+    int best = -1;
+    for (uint32_t i = 0; i < g.cm_count; i++) {
+        const VkCooperativeMatrixPropertiesKHR *c = &g.cm[i];
+        if (c->scope != VK_SCOPE_SUBGROUP_KHR || c->saturatingAccumulation) continue;
+        if (int8 ? !(c->AType == VK_COMPONENT_TYPE_SINT8_KHR && c->BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                     c->CType == VK_COMPONENT_TYPE_SINT32_KHR && c->ResultType == VK_COMPONENT_TYPE_SINT32_KHR)
+                 : !(c->AType == VK_COMPONENT_TYPE_FLOAT16_KHR && c->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                     c->CType == VK_COMPONENT_TYPE_FLOAT16_KHR && c->ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR))
+            continue;
+        if (best < 0 || c->NSize < g.cm[best].NSize ||
+            (c->NSize == g.cm[best].NSize && c->MSize * c->KSize > g.cm[best].MSize * g.cm[best].KSize))
+            best = (int)i;
+    }
+    if (best < 0) return 0;
+    *m = g.cm[best].MSize; *n = g.cm[best].NSize; *k = g.cm[best].KSize;
+    return 1;
+}
+
+struct mat_gen { uint32_t mk, kn; int int8; };
+
+static void gen_matrix(uint8_t *dst, VkDeviceSize off, VkDeviceSize n, const void *ctx)
+{
+    const struct mat_gen *c = ctx;
+    if (c->int8) {
+        memset(dst, 1, n);   /* A = B = 1 */
+        return;
+    }
+    for (VkDeviceSize i = 0; i < n; i += 2) {
+        uint16_t h = 0x3000;   /* 0.125 */
+        memcpy(dst + i, &h, 2);
+    }
+}
+
+static float half_to_float(uint16_t h)
+{
+    uint32_t e = (h >> 10) & 31, m = h & 1023;
+    float v = e == 0 ? m / 1024.0f / 16384.0f : (1.0f + m / 1024.0f) * ldexpf(1.0f, (int)e - 15);
+    return (h & 0x8000) ? -v : v;
+}
+
+static int scene_matrix_common(const char *name, int int8)
+{
+    int rc = 0;
+    struct comp_ctx c = { 0 };
+    VkBuffer in_b = VK_NULL_HANDLE, out_b = VK_NULL_HANDLE;
+    VkDeviceMemory in_m = VK_NULL_HANDLE, out_m = VK_NULL_HANDLE;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    struct stats st;
+    uint32_t M, N, K;
+    if (!g.coopmat || !pick_matrix(int8, &M, &N, &K)) {
+        printf("DLBENCH skip scene=%s msg=the driver has no %s cooperative matrix (VK_KHR_cooperative_matrix)\n",
+               name, int8 ? "int8" : "fp16");
+        return 0;
+    }
+    const VkDeviceSize esz = int8 ? 1 : 2, osz = int8 ? 4 : 2;
+    struct mat_gen gen = { M * K, K * N, int8 };
+    VkDeviceSize in_size = (VkDeviceSize)(M * K + K * N) * esz;
+    VkDeviceSize out_size = (VkDeviceSize)MAT_GROUPS * M * N * osz;
+    CK(make_buffer(in_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &in_b, &in_m, NULL), "creating the input buffer");
+    CK(make_buffer(out_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &out_b, &out_m, NULL), "creating the output buffer");
+    CK(upload_buffer(in_b, in_size, gen_matrix, &gen), "uploading the matrices");
+    CK(alloc_set(g.dsl_comp, &c.set), "allocating a descriptor set");
+    set_buffer(c.set, 0, in_b);
+    set_buffer(c.set, 1, out_b);
+    if (int8)
+        CK(make_module(SHADER(spv_matrix8_v13_comp), &mod), "creating the shader");
+    else
+        CK(make_module(SHADER(spv_matrix_v13_comp), &mod), "creating the shader");
+    uint32_t spec[4] = { M, N, K, g.subgroup ? g.subgroup : 64 };
+    VkSpecializationMapEntry me[4] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 }, { 3, 12, 4 } };
+    VkSpecializationInfo si = { 4, me, sizeof(spec), spec };
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = spec[3] };
+    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.pNext = &rss;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = mod;
+    ci.stage.pName = "main";
+    ci.stage.pSpecializationInfo = &si;
+    ci.layout = g.pl_comp;
+    CK(vkCreateComputePipelines(g.device, VK_NULL_HANDLE, 1, &ci, NULL, &c.pipe), "creating the pipeline");
+    c.groups = MAT_GROUPS;
+    struct loop L = { name, comp_record, &c, 0, 0 };
+    if ((rc = run_loop(&L, &st))) goto out;
+    /* Every element is K * a * b * 256: fp16 0.125 * 0.125 * 16 * 256 = 64 for K = 16, int8 K * 256. */
+    VkDeviceSize offs[4] = { 0, osz * 7, (VkDeviceSize)(MAT_GROUPS / 2) * M * N * osz + osz * 5, out_size - osz };
+    CK(read_buffer(out_b, offs, 4, osz, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT), "reading the results");
+    const char *check = "ok";
+    for (int i = 0; i < 4; i++) {
+        if (int8) {
+            int32_t v;
+            memcpy(&v, g.readback_map + i * osz, 4);
+            if (v != (int32_t)(K * MAT_ITERS)) check = "differs";
+        } else {
+            uint16_t h;
+            memcpy(&h, g.readback_map + i * osz, 2);
+            float want = 0.015625f * K * MAT_ITERS;
+            if (fabsf(half_to_float(h) - want) > want * 0.01f) check = "differs";
+        }
+    }
+    double ops = 2.0 * M * N * K * MAT_ITERS * MAT_GROUPS;
+    printf("DLBENCH note scene=%s msg=tile M=%u N=%u K=%u subgroup=%u\n", name, M, N, K, spec[3]);
+    print_result(name, &st, ops / 1e12 / (st.avg / 1000.0), int8 ? "TOPS" : "TFLOPS", "higher", check);
+out:
+    scene_done();
+    if (mod) vkDestroyShaderModule(g.device, mod, NULL);
+    vkDestroyPipeline(g.device, c.pipe, NULL);
+    vkDestroyBuffer(g.device, in_b, NULL);
+    vkDestroyBuffer(g.device, out_b, NULL);
+    vkFreeMemory(g.device, in_m, NULL);
+    vkFreeMemory(g.device, out_m, NULL);
+    return rc;
+}
+
+static int scene_matrix(const char *name) { return scene_matrix_common(name, 0); }
+static int scene_matrix8(const char *name) { return scene_matrix_common(name, 1); }
+#else
+static int scene_matrix(const char *name)
+{
+    printf("DLBENCH skip scene=%s msg=built without VK_KHR_cooperative_matrix headers\n", name);
+    return 0;
+}
+static int scene_matrix8(const char *name) { return scene_matrix(name); }
+#endif
+
 /* bandwidth: a shader copies 64 MiB from one buffer to another. */
 #define BW_BYTES (64u << 20)
 
@@ -1542,6 +1689,7 @@ static const struct {
     { "cube", scene_cube },         { "fill", scene_fill },         { "texture", scene_texture },
     { "geometry", scene_geometry }, { "draws", scene_draws },       { "passes", scene_passes },
     { "compute", scene_compute },   { "bandwidth", scene_bandwidth }, { "pipelines", scene_pipelines },
+    { "matrix", scene_matrix },     { "matrix8", scene_matrix8 },
 };
 #define SCENE_COUNT (int)(sizeof(scenes) / sizeof(scenes[0]))
 
@@ -1753,6 +1901,10 @@ static int init_vulkan(const char *lib)
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
     app.pApplicationName = "DriverLab speed test";
     app.apiVersion = VK_API_VERSION_1_0;
+    PFN_vkEnumerateInstanceVersion eiv = (PFN_vkEnumerateInstanceVersion)gipa(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+    uint32_t iver = VK_API_VERSION_1_0;
+    if (eiv && eiv(&iver) == VK_SUCCESS && iver >= VK_API_VERSION_1_3)
+        app.apiVersion = VK_API_VERSION_1_3;   /* for the matrix scenes; the others use 1.0 only */
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pApplicationInfo = &app;
     VkResult r = vkCreateInstance(&ici, NULL, &g.instance);
@@ -1787,6 +1939,56 @@ static int init_vulkan(const char *lib)
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+#ifdef VK_KHR_cooperative_matrix
+    /* Matrix cores: VK_KHR_cooperative_matrix with fp16 / int8 storage, when the driver has all of it. */
+    const char *cm_ext[] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME };
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &cmf };
+    VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12 };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
+    PFN_vkEnumerateDeviceExtensionProperties edep =
+        (PFN_vkEnumerateDeviceExtensionProperties)gipa(g.instance, "vkEnumerateDeviceExtensionProperties");
+    PFN_vkGetPhysicalDeviceFeatures2 gpf2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(g.instance, "vkGetPhysicalDeviceFeatures2");
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR gcm =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)gipa(g.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    PFN_vkGetPhysicalDeviceProperties2 gpp2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(g.instance, "vkGetPhysicalDeviceProperties2");
+    int has_cm = 0;
+    if (app.apiVersion >= VK_API_VERSION_1_3 && g.props.apiVersion >= VK_API_VERSION_1_3 && edep && gpf2 && gcm && gpp2) {
+        uint32_t en = 0;
+        edep(g.phys, NULL, &en, NULL);
+        VkExtensionProperties *ep = calloc(en ? en : 1, sizeof(*ep));
+        if (ep && edep(g.phys, NULL, &en, ep) == VK_SUCCESS)
+            for (uint32_t i = 0; i < en; i++)
+                if (!strcmp(ep[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_cm = 1;
+        free(ep);
+    }
+    if (has_cm) {
+        gpf2(g.phys, &f2);
+        if (cmf.cooperativeMatrix && f12.vulkanMemoryModel && f12.shaderFloat16 && f12.shaderInt8 &&
+            f12.storageBuffer8BitAccess && f11.storageBuffer16BitAccess) {
+            VkPhysicalDeviceCooperativeMatrixFeaturesKHR on_cm = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, .cooperativeMatrix = VK_TRUE };
+            static VkPhysicalDeviceVulkan12Features on12;
+            static VkPhysicalDeviceVulkan11Features on11;
+            static VkPhysicalDeviceCooperativeMatrixFeaturesKHR on_cm_s;
+            on_cm_s = on_cm;
+            on12 = (VkPhysicalDeviceVulkan12Features){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &on_cm_s,
+                .vulkanMemoryModel = VK_TRUE, .shaderFloat16 = VK_TRUE, .shaderInt8 = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE };
+            on11 = (VkPhysicalDeviceVulkan11Features){ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &on12,
+                .storageBuffer16BitAccess = VK_TRUE };
+            dci.pNext = &on11;
+            dci.enabledExtensionCount = 1;
+            dci.ppEnabledExtensionNames = cm_ext;
+            g.coopmat = 1;
+            g.cm_count = 64;
+            for (uint32_t i = 0; i < 64; i++) g.cm[i] = (VkCooperativeMatrixPropertiesKHR){ .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR };
+            if (gcm(g.phys, &g.cm_count, g.cm) < 0) g.cm_count = 0;
+            VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+            VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg };
+            gpp2(g.phys, &p2);
+            g.subgroup = sg.subgroupSize;
+        }
+    }
+#endif
     if ((r = vkCreateDevice(g.phys, &dci, NULL, &g.device))) return init_fail("vkCreateDevice failed", vkres(r));
 #define LOAD_D(f) if (!(f = (PFN_##f)vkGetDeviceProcAddr(g.device, #f))) return init_fail("driver is missing " #f, NULL);
     FUNCS_DEVICE(LOAD_D)
